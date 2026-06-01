@@ -1,0 +1,20 @@
+# Secrets — NEVER commit these
+.env
+*.pem
+*.key
+*.crt
+nginx/certs/
+
+# Runtime data
+/data/
+node*-data/
+
+# Init output (contains root token and shares)
+init-output.json
+strongbox-init.json
+
+# Docker
+*.log
+
+# Screenshots (large binaries)
+screenshots/*.png

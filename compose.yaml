@@ -1,0 +1,171 @@
+version: "3.9"
+
+networks:
+  strongbox-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
+
+volumes:
+  node1-data:
+  node2-data:
+  node3-data:
+  postgres-data:
+  certs:
+
+services:
+
+  # ── PostgreSQL ─────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: strongbox-postgres
+    restart: unless-stopped
+    networks:
+      strongbox-net:
+        ipv4_address: 172.28.0.10
+    environment:
+      POSTGRES_DB: strongbox
+      POSTGRES_USER: sbadmin
+      POSTGRES_PASSWORD: ${PG_PASSWORD:-changeme123}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sbadmin -d strongbox"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  # ── Node 1 ─────────────────────────────────────────────────────────────────
+  node1:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: strongbox-node1
+    restart: unless-stopped
+    networks:
+      strongbox-net:
+        ipv4_address: 172.28.0.11
+    volumes:
+      - node1-data:/data
+      - ./config.yaml:/app/config.yaml:ro
+    environment:
+      NODE_ID: node1
+      PORT: 8200
+      PEERS: node2:8200,node3:8200
+      DATA_DIR: /data
+      PG_HOST: postgres
+      PG_PORT: 5432
+      PG_DB: strongbox
+      PG_USER: sbadmin
+      PG_PASSWORD: ${PG_PASSWORD:-changeme123}
+      AUDIT_HMAC_SECRET: ${AUDIT_HMAC_SECRET:-audit-secret-please-change}
+      ELECTION_TIMEOUT_MIN_MS: 150
+      ELECTION_TIMEOUT_MAX_MS: 300
+      HEARTBEAT_INTERVAL_MS: 50
+      LEASE_DEFAULT_TTL: 3600
+      LEASE_MAX_TTL: 86400
+      LEASE_REAPER_INTERVAL: 5
+      DYNAMIC_LEASE_TTL: 3600
+      DYNAMIC_MAX_TTL: 14400
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8200/v1/sys/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  # ── Node 2 ─────────────────────────────────────────────────────────────────
+  node2:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: strongbox-node2
+    restart: unless-stopped
+    networks:
+      strongbox-net:
+        ipv4_address: 172.28.0.12
+    volumes:
+      - node2-data:/data
+      - ./config.yaml:/app/config.yaml:ro
+    environment:
+      NODE_ID: node2
+      PORT: 8200
+      PEERS: node1:8200,node3:8200
+      DATA_DIR: /data
+      PG_HOST: postgres
+      PG_PORT: 5432
+      PG_DB: strongbox
+      PG_USER: sbadmin
+      PG_PASSWORD: ${PG_PASSWORD:-changeme123}
+      AUDIT_HMAC_SECRET: ${AUDIT_HMAC_SECRET:-audit-secret-please-change}
+      ELECTION_TIMEOUT_MIN_MS: 150
+      ELECTION_TIMEOUT_MAX_MS: 300
+      HEARTBEAT_INTERVAL_MS: 50
+      LEASE_DEFAULT_TTL: 3600
+      LEASE_MAX_TTL: 86400
+      LEASE_REAPER_INTERVAL: 5
+      DYNAMIC_LEASE_TTL: 3600
+      DYNAMIC_MAX_TTL: 14400
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # ── Node 3 ─────────────────────────────────────────────────────────────────
+  node3:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: strongbox-node3
+    restart: unless-stopped
+    networks:
+      strongbox-net:
+        ipv4_address: 172.28.0.13
+    volumes:
+      - node3-data:/data
+      - ./config.yaml:/app/config.yaml:ro
+    environment:
+      NODE_ID: node3
+      PORT: 8200
+      PEERS: node1:8200,node2:8200
+      DATA_DIR: /data
+      PG_HOST: postgres
+      PG_PORT: 5432
+      PG_DB: strongbox
+      PG_USER: sbadmin
+      PG_PASSWORD: ${PG_PASSWORD:-changeme123}
+      AUDIT_HMAC_SECRET: ${AUDIT_HMAC_SECRET:-audit-secret-please-change}
+      ELECTION_TIMEOUT_MIN_MS: 150
+      ELECTION_TIMEOUT_MAX_MS: 300
+      HEARTBEAT_INTERVAL_MS: 50
+      LEASE_DEFAULT_TTL: 3600
+      LEASE_MAX_TTL: 86400
+      LEASE_REAPER_INTERVAL: 5
+      DYNAMIC_LEASE_TTL: 3600
+      DYNAMIC_MAX_TTL: 14400
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # ── Nginx ──────────────────────────────────────────────────────────────────
+  nginx:
+    image: nginx:alpine
+    container_name: strongbox-nginx
+    restart: unless-stopped
+    networks:
+      strongbox-net:
+        ipv4_address: 172.28.0.2
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - certs:/etc/nginx/certs:ro
+    depends_on:
+      - node1
+      - node2
+      - node3

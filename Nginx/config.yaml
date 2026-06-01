@@ -1,0 +1,45 @@
+# config.yaml
+
+cluster:
+  node_id: "${NODE_ID}"           # injected by compose
+  port: "${PORT}"
+  peers: "${PEERS}"               # comma-separated host:port
+
+shamir:
+  shares: 5                       # N
+  threshold: 3                    # K — any 3 of 5 reconstruct
+
+election:
+  timeout_min_ms: 150
+  timeout_max_ms: 300
+  heartbeat_interval_ms: 50
+  vote_timeout_ms: 100
+
+lease:
+  default_ttl_seconds: 3600       # 1 hour
+  max_ttl_seconds: 86400          # 24 hours
+  reaper_interval_seconds: 5
+
+dynamic_postgres:
+  host: "${PG_HOST}"
+  port: 5432
+  database: "${PG_DB}"
+  admin_user: "${PG_USER}"
+  admin_password: "${PG_PASSWORD}"
+  role_grants: "CONNECT ON DATABASE ${PG_DB}"
+  lease_ttl_seconds: 3600
+  max_ttl_seconds: 14400
+
+auth:
+  token_ttl_seconds: 86400
+  root_token_ttl_seconds: 0       # 0 = never expires
+
+audit:
+  log_path: "/data/audit.log"
+
+storage:
+  data_path: "/data"
+
+tls:
+  cert: "/etc/nginx/certs/fullchain.pem"
+  key: "/etc/nginx/certs/privkey.pem"

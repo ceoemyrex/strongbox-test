@@ -1,0 +1,546 @@
+#!/usr/bin/env bash
+# bin/strongbox — StrongBox server entrypoint
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+APP_DIR="$(dirname "$SCRIPT_DIR")"
+
+# ── Source all libraries ──────────────────────────────────────────────────────
+source "$APP_DIR/lib/crypto.sh"
+source "$APP_DIR/lib/storage.sh"
+source "$APP_DIR/lib/auth.sh"
+source "$APP_DIR/lib/audit.sh"
+source "$APP_DIR/lib/lease.sh"
+source "$APP_DIR/lib/dynamic.sh"
+source "$APP_DIR/lib/consensus.sh"
+source "$APP_DIR/lib/http.sh"
+
+# ── Global state ──────────────────────────────────────────────────────────────
+SEALED=true
+KEK=""                      # lives only in memory after unseal
+UNSEAL_SHARES=()            # temporary — zeroed after unseal
+DATA_DIR="${DATA_DIR:-/data}"
+
+# ── Logging ───────────────────────────────────────────────────────────────────
+log_info()  { echo "[$(date -u +%FT%TZ)] [INFO]  $*" >&2; }
+log_error() { echo "[$(date -u +%FT%TZ)] [ERROR] $*" >&2; }
+
+# ── JSON response helpers ─────────────────────────────────────────────────────
+http_ok()          { printf 'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n%s' "$1"; }
+http_created()     { printf 'HTTP/1.1 201 Created\r\nContent-Type: application/json\r\n\r\n%s' "$1"; }
+http_no_content()  { printf 'HTTP/1.1 204 No Content\r\n\r\n'; }
+http_bad_request() { printf 'HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\r\n%s' "$1"; }
+http_unauthorized(){ printf 'HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\n\r\n%s' "$1"; }
+http_forbidden()   { printf 'HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n\r\n%s' "$1"; }
+http_not_found()   { printf 'HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n\r\n{"error":"not found"}'; }
+http_sealed()      { printf 'HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n\r\n{"error":"vault is sealed"}'; }
+http_error()       { printf 'HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n\r\n%s' "$1"; }
+
+# ── Sealed gate ───────────────────────────────────────────────────────────────
+require_unsealed() {
+    if [ "$SEALED" = "true" ]; then
+        http_sealed
+        return 1
+    fi
+}
+
+# ── Auth gate ─────────────────────────────────────────────────────────────────
+require_auth() {
+    local token="$1"
+    if [ -z "$token" ]; then
+        http_unauthorized '{"error":"missing token"}'
+        return 1
+    fi
+    if ! auth_validate_token "$token"; then
+        http_unauthorized '{"error":"invalid or revoked token"}'
+        return 1
+    fi
+}
+
+# ── Request dispatcher ────────────────────────────────────────────────────────
+dispatch_request() {
+    local method="$1" path="$2" token="$3" body="$4"
+
+    log_info "REQ: $method $path"
+
+    # ── /sys routes (work sealed) ──────────────────────────────────────────
+    case "$method $path" in
+
+        "GET /v1/sys/health")
+            http_ok "$(consensus_get_health "$SEALED")"
+            return ;;
+
+        "POST /v1/sys/init")
+            handle_init "$body"
+            return ;;
+
+        "POST /v1/sys/unseal")
+            handle_unseal "$body"
+            return ;;
+
+        "POST /v1/sys/seal")
+            require_auth "$token" || return
+            handle_seal
+            return ;;
+    esac
+
+    # ── Internal cluster RPCs ──────────────────────────────────────────────
+    case "$method $path" in
+        "POST /internal/vote")
+            echo "$(consensus_handle_vote_request "$body")"
+            return ;;
+        "POST /internal/heartbeat")
+            echo "$(consensus_handle_heartbeat "$body")"
+            return ;;
+    esac
+
+    # ── Everything else requires unsealed ─────────────────────────────────
+    require_unsealed || return
+
+    # ── Auth routes ────────────────────────────────────────────────────────
+    case "$method $path" in
+
+        "POST /v1/auth/login")
+            handle_login "$body"
+            return ;;
+
+        "POST /v1/auth/revoke")
+            require_auth "$token" || return
+            handle_revoke "$body"
+            return ;;
+
+        "GET /v1/auth/self")
+            require_auth "$token" || return
+            handle_auth_self "$token"
+            return ;;
+    esac
+
+    # ── Policy routes ──────────────────────────────────────────────────────
+    case "$method $path" in
+        "PUT /v1/policies/"*)
+            require_auth "$token" || return
+            local policy_name="${path#/v1/policies/}"
+            handle_policy_put "$policy_name" "$body" "$token"
+            return ;;
+        "GET /v1/policies/"*)
+            require_auth "$token" || return
+            local policy_name="${path#/v1/policies/}"
+            handle_policy_get "$policy_name" "$token"
+            return ;;
+    esac
+
+    # ── Secret routes ──────────────────────────────────────────────────────
+    case "$method $path" in
+        "PUT /v1/secrets/"*)
+            require_auth "$token" || return
+            # Writes → leader only
+            if ! consensus_is_leader; then
+                local leader
+                leader=$(consensus_get_leader_host)
+                printf 'HTTP/1.1 307 Temporary Redirect\r\nLocation: http://%s%s\r\n\r\n' \
+                    "$leader" "$path"
+                return
+            fi
+            if ! consensus_can_write; then
+                http_error '{"error":"minority partition — refusing write"}'
+                return
+            fi
+            local secret_path="${path#/v1/secrets/}"
+            handle_secret_put "$secret_path" "$body" "$token"
+            return ;;
+
+        "GET /v1/secrets/"*)
+            require_auth "$token" || return
+            local secret_path="${path#/v1/secrets/}"
+            # Strip query string
+            local qs=""
+            if [[ "$secret_path" == *"?"* ]]; then
+                qs="${secret_path#*?}"
+                secret_path="${secret_path%%\?*}"
+            fi
+            handle_secret_get "$secret_path" "$qs" "$token"
+            return ;;
+
+        "DELETE /v1/secrets/"*)
+            require_auth "$token" || return
+            if ! consensus_is_leader; then
+                local leader
+                leader=$(consensus_get_leader_host)
+                printf 'HTTP/1.1 307 Temporary Redirect\r\nLocation: http://%s%s\r\n\r\n' \
+                    "$leader" "$path"
+                return
+            fi
+            local secret_path="${path#/v1/secrets/}"
+            handle_secret_delete "$secret_path" "$token"
+            return ;;
+    esac
+
+    # ── Dynamic secrets ────────────────────────────────────────────────────
+    case "$method $path" in
+        "GET /v1/dynamic-postgres/"*)
+            require_auth "$token" || return
+            local role_name="${path#/v1/dynamic-postgres/}"
+            handle_dynamic_postgres "$role_name" "$token"
+            return ;;
+    esac
+
+    # ── Lease routes ───────────────────────────────────────────────────────
+    case "$method $path" in
+        "POST /v1/leases/"*"/renew")
+            require_auth "$token" || return
+            local lease_id="${path#/v1/leases/}"
+            lease_id="${lease_id%/renew}"
+            handle_lease_renew "$lease_id" "$token"
+            return ;;
+        "POST /v1/leases/"*"/revoke")
+            require_auth "$token" || return
+            local lease_id="${path#/v1/leases/}"
+            lease_id="${lease_id%/revoke}"
+            handle_lease_revoke "$lease_id" "$token"
+            return ;;
+    esac
+
+    # ── Audit log ──────────────────────────────────────────────────────────
+    case "$method $path" in
+        "GET /v1/audit"*)
+            require_auth "$token" || return
+            handle_audit_query "$path" "$token"
+            return ;;
+    esac
+
+    http_not_found
+}
+
+# ── /sys/init handler ─────────────────────────────────────────────────────────
+handle_init() {
+    local body="$1"
+
+    if [ -f "$DATA_DIR/.initialized" ]; then
+        http_bad_request '{"error":"already initialized"}'
+        return
+    fi
+
+    local n k
+    n=$(grep 'shares:'    config.yaml | awk '{print $2}')
+    k=$(grep 'threshold:' config.yaml | awk '{print $2}')
+
+    # Generate master key (KEK)
+    local master_key
+    master_key=$(openssl rand -hex 32)
+
+    # Split into N shares with threshold K
+    local shares_json
+    shares_json=$(python3 lib/shamir.py split "$master_key" "$n" "$k")
+
+    # Store wrapped KEK on disk (encrypted with itself — bootstrap)
+    # In production: wrap with a hardware root. Here we store shares separately.
+    echo "$master_key" | openssl enc -aes-256-cbc -pbkdf2 -pass pass:"${NODE_ID}" \
+        -out "$DATA_DIR/.kek.enc" 2>/dev/null
+
+    # Generate root token
+    local root_token
+    root_token=$(openssl rand -hex 32)
+    auth_store_root_token "$root_token"
+
+    # Mark initialized
+    touch "$DATA_DIR/.initialized"
+
+    # Zero master key from this scope
+    master_key=""
+    unset master_key
+
+    log_info "INIT: Cluster initialized. N=$n K=$k"
+    audit_append "system" "init" "/sys/init" "ok"
+
+    http_created "{\"shares\": $shares_json, \"root_token\": \"$root_token\"}"
+}
+
+# ── /sys/unseal handler ───────────────────────────────────────────────────────
+handle_unseal() {
+    local body="$1"
+    local share
+    share=$(echo "$body" | jq -r '.share')
+
+    UNSEAL_SHARES+=("$share")
+
+    local k
+    k=$(grep 'threshold:' config.yaml | awk '{print $2}')
+    local collected=${#UNSEAL_SHARES[@]}
+
+    log_info "UNSEAL: Collected $collected/$k shares"
+
+    if (( collected >= k )); then
+        # Reconstruct master key
+        local shares_arg
+        shares_arg=$(printf '%s\n' "${UNSEAL_SHARES[@]}" | jq -Rs 'split("\n")[:-1]')
+        local master_key
+        master_key=$(python3 lib/shamir.py combine "$shares_arg")
+
+        if [ -z "$master_key" ]; then
+            http_error '{"error":"key reconstruction failed"}'
+            # Zero shares
+            for i in "${!UNSEAL_SHARES[@]}"; do
+                UNSEAL_SHARES[$i]=""
+            done
+            UNSEAL_SHARES=()
+            return
+        fi
+
+        # Unwrap KEK — store only in memory
+        KEK="$master_key"
+        SEALED=false
+
+        # ── ZERO everything immediately ────────────────────────────────────
+        for i in "${!UNSEAL_SHARES[@]}"; do
+            UNSEAL_SHARES[$i]=""
+        done
+        UNSEAL_SHARES=()
+        master_key=""
+        unset master_key
+        share=""
+        unset share
+
+        log_info "UNSEAL: Vault unsealed successfully. All shares zeroed."
+        audit_append "system" "unseal" "/sys/unseal" "ok"
+
+        http_ok "{\"sealed\": false, \"progress\": \"$k/$k\"}"
+    else
+        http_ok "{\"sealed\": true, \"progress\": \"$collected/$k\"}"
+    fi
+}
+
+# ── /sys/seal handler ─────────────────────────────────────────────────────────
+handle_seal() {
+    KEK=""
+    unset KEK
+    SEALED=true
+    log_info "SEAL: Vault sealed by operator"
+    audit_append "system" "seal" "/sys/seal" "ok"
+    http_no_content
+}
+
+# ── Secret handlers ───────────────────────────────────────────────────────────
+handle_secret_put() {
+    local path="$1" body="$2" token="$3"
+
+    # Policy check
+    if ! auth_check_policy "$token" "write" "secret/$path"; then
+        audit_append "$token" "write" "secret/$path" "denied"
+        http_forbidden '{"error":"policy does not allow write"}'
+        return
+    fi
+
+    local version
+    version=$(storage_put "secret/$path" "$body" "$KEK")
+
+    audit_append "$token" "write" "secret/$path" "ok"
+    http_created "{\"version\": $version}"
+}
+
+handle_secret_get() {
+    local path="$1" qs="$2" token="$3"
+
+    # Policy check
+    if ! auth_check_policy "$token" "read" "secret/$path"; then
+        audit_append "$token" "read" "secret/$path" "denied"
+        http_forbidden '{"error":"policy does not allow read"}'
+        return
+    fi
+
+    local version=""
+    if [[ "$qs" == *"version="* ]]; then
+        version=$(echo "$qs" | grep -oP 'version=\K[0-9]+')
+    fi
+
+    local result
+    result=$(storage_get "secret/$path" "$version" "$KEK")
+
+    if [ -z "$result" ]; then
+        http_not_found
+        return
+    fi
+
+    # Create a lease
+    local lease_id lease_ttl
+    lease_ttl=$(grep 'default_ttl_seconds:' config.yaml | head -1 | awk '{print $2}')
+    lease_id=$(lease_create "secret/$path" "$token" "$lease_ttl" "static")
+
+    audit_append "$token" "read" "secret/$path" "ok"
+    http_ok "{\"data\": $result, \"lease_id\": \"$lease_id\", \"ttl\": $lease_ttl}"
+}
+
+handle_secret_delete() {
+    local path="$1" token="$2"
+
+    if ! auth_check_policy "$token" "delete" "secret/$path"; then
+        audit_append "$token" "delete" "secret/$path" "denied"
+        http_forbidden '{"error":"policy does not allow delete"}'
+        return
+    fi
+
+    storage_delete "secret/$path"
+    audit_append "$token" "delete" "secret/$path" "ok"
+    http_no_content
+}
+
+# ── Auth handlers ─────────────────────────────────────────────────────────────
+handle_login() {
+    local body="$1"
+    local username password
+    username=$(echo "$body" | jq -r '.username')
+    password=$(echo "$body" | jq -r '.password')
+
+    local result
+    result=$(auth_login "$username" "$password")
+
+    if [ -z "$result" ]; then
+        audit_append "anonymous" "login" "/auth/login" "denied"
+        http_unauthorized '{"error":"invalid credentials"}'
+        return
+    fi
+
+    audit_append "$(echo "$result" | jq -r '.token')" "login" "/auth/login" "ok"
+    http_ok "$result"
+}
+
+handle_revoke() {
+    local body="$1"
+    local target_token
+    target_token=$(echo "$body" | jq -r '.token')
+    auth_revoke_token "$target_token"
+    audit_append "$target_token" "revoke" "/auth/revoke" "ok"
+    http_no_content
+}
+
+handle_auth_self() {
+    local token="$1"
+    local info
+    info=$(auth_token_info "$token")
+    http_ok "$info"
+}
+
+# ── Policy handlers ───────────────────────────────────────────────────────────
+handle_policy_put() {
+    local name="$1" body="$2" token="$3"
+    auth_put_policy "$name" "$body"
+    audit_append "$token" "write" "policy/$name" "ok"
+    http_created "{\"name\": \"$name\"}"
+}
+
+handle_policy_get() {
+    local name="$1" token="$2"
+    local result
+    result=$(auth_get_policy "$name")
+    [ -z "$result" ] && { http_not_found; return; }
+    http_ok "$result"
+}
+
+# ── Dynamic Postgres handler ──────────────────────────────────────────────────
+handle_dynamic_postgres() {
+    local role="$1" token="$2"
+
+    if ! auth_check_policy "$token" "read" "dynamic-postgres/$role"; then
+        audit_append "$token" "read" "dynamic-postgres/$role" "denied"
+        http_forbidden '{"error":"policy does not allow read"}'
+        return
+    fi
+
+    local result
+    result=$(dynamic_postgres_create "$role")
+
+    if [ -z "$result" ]; then
+        http_error '{"error":"failed to create dynamic credential"}'
+        return
+    fi
+
+    local lease_ttl
+    lease_ttl=$(grep 'lease_ttl_seconds:' config.yaml | head -1 | awk '{print $2}')
+    local lease_id
+    lease_id=$(lease_create "dynamic-postgres/$role" "$token" "$lease_ttl" "dynamic")
+
+    audit_append "$token" "read" "dynamic-postgres/$role" "ok"
+    http_ok "{\"credential\": $result, \"lease_id\": \"$lease_id\", \"ttl\": $lease_ttl}"
+}
+
+# ── Lease handlers ────────────────────────────────────────────────────────────
+handle_lease_renew() {
+    local lease_id="$1" token="$2"
+    local result
+    result=$(lease_renew "$lease_id")
+    [ -z "$result" ] && { http_not_found; return; }
+    http_ok "$result"
+}
+
+handle_lease_revoke() {
+    local lease_id="$1" token="$2"
+    lease_revoke "$lease_id"
+    audit_append "$token" "revoke" "lease/$lease_id" "ok"
+    http_no_content
+}
+
+# ── Audit query handler ───────────────────────────────────────────────────────
+handle_audit_query() {
+    local path="$1" token="$2"
+    local filter_token=""
+    if [[ "$path" == *"token="* ]]; then
+        filter_token=$(echo "$path" | grep -oP 'token=\K[^&]+')
+    fi
+    local result
+    result=$(audit_query "$filter_token")
+    http_ok "$result"
+}
+
+# ── HTTP server loop ──────────────────────────────────────────────────────────
+start_server() {
+    log_info "SERVER: Listening on port $PORT"
+    while true; do
+        # Use socat to handle one connection at a time
+        socat TCP-LISTEN:"$PORT",reuseaddr,fork \
+            SYSTEM:"$(declare -f); \
+                     source $APP_DIR/lib/http.sh; \
+                     http_handle_connection" &
+        wait
+    done
+}
+
+# Better approach — use socat with a handler script
+start_http_server() {
+    log_info "SERVER: Starting HTTP server on :$PORT"
+    socat TCP-LISTEN:"$PORT",reuseaddr,fork \
+        EXEC:"$APP_DIR/bin/strongbox-worker" &
+    SERVER_PID=$!
+    log_info "SERVER: PID $SERVER_PID"
+}
+
+# ── Startup sequence ──────────────────────────────────────────────────────────
+main() {
+    log_info "STRONGBOX: Starting node $NODE_ID"
+
+    # Ensure data directory exists
+    mkdir -p "$DATA_DIR"
+
+    # Initialise subsystems
+    storage_init
+    auth_init
+    audit_init
+    lease_init
+    dynamic_init
+
+    # Start consensus (election watcher runs in background)
+    consensus_init
+
+    # Start lease reaper in background
+    lease_reaper_loop &
+    REAPER_PID=$!
+    log_info "REAPER: Started (PID $REAPER_PID)"
+
+    # Start HTTP server
+    log_info "SERVER: Vault is SEALED — only /sys/health and /sys/unseal will respond"
+    http_serve "$PORT" dispatch_request
+
+    # Cleanup on exit
+    trap 'kill $REAPER_PID $WATCHER_PID 2>/dev/null; exit' SIGTERM SIGINT
+    wait
+}
+
+main "$@"
